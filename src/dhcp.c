@@ -1488,7 +1488,8 @@ int dhcp_ipwhitelist(struct pkt_ipphdr_t *iph, unsigned char dst) {
 #endif
 
 size_t icmpfrag(struct dhcp_conn_t *conn,
-		uint8_t *pack, size_t plen, uint8_t *orig_pack) {
+		uint8_t *pack, size_t plen,
+		uint8_t *orig_pack, size_t orig_len) {
   /*
     0                   1                   2                   3
     0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1
@@ -1505,14 +1506,20 @@ size_t icmpfrag(struct dhcp_conn_t *conn,
   */
 
   size_t icmp_req_len = PKT_IP_HLEN + 8;
-
-  size_t icmp_ip_len = PKT_IP_HLEN + sizeof(struct pkt_icmphdr_t) +
-      4 + icmp_req_len;
-
-  size_t icmp_full_len = icmp_ip_len + sizeofeth(orig_pack);
+  size_t icmp_ip_len;
+  size_t icmp_full_len;
 
   struct pkt_iphdr_t  *orig_pack_iph  = pkt_iphdr(orig_pack);
   struct pkt_ethhdr_t *orig_pack_ethh = pkt_ethhdr(orig_pack);
+
+  if (orig_len < sizeofeth(orig_pack) + PKT_IP_HLEN) return 0;
+  if (icmp_req_len > orig_len - sizeofeth(orig_pack))
+    icmp_req_len = orig_len - sizeofeth(orig_pack);
+
+  icmp_ip_len = PKT_IP_HLEN + sizeof(struct pkt_icmphdr_t) +
+      4 + icmp_req_len;
+
+  icmp_full_len = icmp_ip_len + sizeofeth(orig_pack);
 
   if (icmp_full_len > plen) return 0;
 
@@ -3814,7 +3821,7 @@ int dhcp_receive_ip(struct dhcp_ctx *ctx, uint8_t *pack, size_t len) {
     syslog(LOG_DEBUG, "%s(%d): function ", __FUNCTION__, __LINE__);
 #endif
 
-  if (len < PKT_IP_HLEN + PKT_ETH_HLEN + 4) {
+  if (len < sizeofeth(pack) + PKT_IP_HLEN + 4) {
 #if(_debug_ > 1)
     if (_options.debug)
       syslog(LOG_DEBUG, "%s(%d): too short", __FUNCTION__, __LINE__);
@@ -3906,13 +3913,16 @@ int dhcp_receive_ip(struct dhcp_ctx *ctx, uint8_t *pack, size_t len) {
 
     if (pack_iph->opt_off_high & 64) { /* Don't Defrag Option */
       uint8_t icmp_pack[1500];
+      size_t icmp_len = icmpfrag(conn, icmp_pack, sizeof(icmp_pack),
+				 pack, len);
 
-      if (_options.debug)
-        syslog(LOG_DEBUG, "%s(%d): Sending fragmentation ICMP", __FUNCTION__, __LINE__);
-      dhcp_send(this, ctx->idx, pack_ethh->src, icmp_pack,
-		icmpfrag(conn, icmp_pack, sizeof(icmp_pack), pack));
+      if (icmp_len) {
+        if (_options.debug)
+          syslog(LOG_DEBUG, "%s(%d): Sending fragmentation ICMP", __FUNCTION__, __LINE__);
+        dhcp_send(this, ctx->idx, pack_ethh->src, icmp_pack, icmp_len);
 
-      OTHER_SENDING(conn, pkt_iphdr(icmp_pack));
+        OTHER_SENDING(conn, pkt_iphdr(icmp_pack));
+      }
     }
 
     OTHER_RECEIVED(conn, pack_iph);
@@ -3936,13 +3946,16 @@ int dhcp_receive_ip(struct dhcp_ctx *ctx, uint8_t *pack, size_t len) {
 
   if (iph_tot_len > _options.mtu && (pack_iph->opt_off_high & 64)) {
     uint8_t icmp_pack[1500];
+    size_t icmp_len = icmpfrag(conn, icmp_pack, sizeof(icmp_pack),
+			       pack, len);
     if (_options.debug)
       syslog(LOG_DEBUG,
              "%s(%d): ICMP frag forbidden for IP packet with length %d > %d", __FUNCTION__, __LINE__,
              iph_tot_len, _options.mtu);
-    dhcp_send(this, ctx->idx, pack_ethh->src, icmp_pack,
-	      icmpfrag(conn, icmp_pack, sizeof(icmp_pack), pack));
-    OTHER_SENDING(conn, pkt_iphdr(icmp_pack));
+    if (icmp_len) {
+      dhcp_send(this, ctx->idx, pack_ethh->src, icmp_pack, icmp_len);
+      OTHER_SENDING(conn, pkt_iphdr(icmp_pack));
+    }
     OTHER_RECEIVED(conn, pack_iph);
     return 0;
   }
