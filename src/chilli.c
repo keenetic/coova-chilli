@@ -3976,6 +3976,37 @@ void session_param_defaults(struct session_params *params) {
 }
 
 /*
+ * Returns 1 if a URL taken from a RADIUS attribute contains control
+ * characters (CR, LF, NUL, ...) or DEL.  Such a URL ends up in the
+ * Location header of the captive portal replies, where CR/LF would
+ * split the HTTP response.
+ */
+static int radius_url_unsafe(const uint8_t *url, size_t len) {
+  size_t i;
+  for (i = 0; i < len; i++)
+    if (url[i] < 0x20 || url[i] == 0x7f)
+      return 1;
+  return 0;
+}
+
+/*
+ * Handles a URL attribute rejected by radius_url_unsafe().  The
+ * attribute is ignored, but a URL kept from an earlier packet must not
+ * outlive the one the RADIUS server tried to replace it with: unless a
+ * URL from this packet has already been accepted (url_set), clear it,
+ * together with the flags that only make sense with a URL.
+ */
+static void radius_url_reject(struct session_params *params, int url_set,
+			      const char *name) {
+  syslog(LOG_WARNING, "config_radius_session: ignoring %s with control characters",
+	 name);
+  if (!url_set) {
+    params->url[0] = 0;
+    params->flags &= ~(UAM_INJECT_URL | UAM_CLEAR_URL);
+  }
+}
+
+/*
  * Returns 1 when the packet asks for an admin reset of appconn.  The
  * caller does the reset with dhcp_release_mac() once it no longer
  * uses appconn, since the reset frees it.
@@ -3989,6 +4020,7 @@ config_radius_session(struct session_params *params,
   size_t offset = 0;
   /*int is_splash = 0;*/
   int seen;
+  int url_set = 0; /* params->url was taken from this packet */
   int admin_reset = 0;
 
   /* Session timeout */
@@ -4104,17 +4136,31 @@ config_radius_session(struct session_params *params,
   if (!radius_getattr(pack, &attr, RADIUS_ATTR_VENDOR_SPECIFIC,
 		      RADIUS_VENDOR_COOVACHILLI,
 		      RADIUS_ATTR_COOVACHILLI_REQUIRE_UAM, 0)) {
-    memcpy(params->url, attr->v.t, attr->l-2);
-    params->url[attr->l-2] = 0;
+    if (radius_url_unsafe(attr->v.t, attr->l-2)) {
+      radius_url_reject(params, url_set, "CoovaChilli-Require-UAM");
+    } else {
+      memcpy(params->url, attr->v.t, attr->l-2);
+      params->url[attr->l-2] = 0;
+      url_set = 1;
+    }
   }
 
 #ifdef ENABLE_REDIRINJECT
   if (!radius_getattr(pack, &attr, RADIUS_ATTR_VENDOR_SPECIFIC,
 		      RADIUS_VENDOR_COOVACHILLI,
 		      RADIUS_ATTR_COOVACHILLI_INJECT_URL, 0)) {
-    memcpy(params->url, attr->v.t, attr->l-2);
-    params->url[attr->l-2] = 0;
-    params->flags |= UAM_INJECT_URL | REQUIRE_UAM_AUTH;
+    if (radius_url_unsafe(attr->v.t, attr->l-2)) {
+      radius_url_reject(params, url_set, "CoovaChilli-Inject-URL");
+      /* do not inject a URL other than the one the server asked for */
+      params->flags &= ~UAM_INJECT_URL;
+      /* but still require UAM authentication, as the server asked */
+      params->flags |= REQUIRE_UAM_AUTH;
+    } else {
+      memcpy(params->url, attr->v.t, attr->l-2);
+      params->url[attr->l-2] = 0;
+      params->flags |= UAM_INJECT_URL | REQUIRE_UAM_AUTH;
+      url_set = 1;
+    }
   }
 #endif
 
@@ -4224,30 +4270,54 @@ config_radius_session(struct session_params *params,
   }
 #endif
 
-  seen = 0;
-  offset = 0;
-  while (!radius_getnextattr(pack, &attr, RADIUS_ATTR_VENDOR_SPECIFIC,
-			     RADIUS_VENDOR_WISPR,
-			     RADIUS_ATTR_WISPR_REDIRECTION_URL,
-			     0, &offset)) {
-    ssize_t clen, nlen = (ssize_t) attr->l - 2;
-    char *url = (char*) attr->v.t;
+  /*
+   * WISPr-Redirection-URL may be split over several attributes.  Put
+   * the parts together aside and only replace params->url once all of
+   * them are accepted, so that a rejected URL does not wipe the one
+   * taken from CoovaChilli-Require-UAM or CoovaChilli-Inject-URL.
+   */
+  {
+    uint8_t wispr_url[sizeof(params->url)];
+    size_t wispr_len = 0;
+    int rejected = 0;
 
-    if (seen == 0) { params->url[0]=0; seen=1; }
-    clen = strlen((char*)params->url);
+    seen = 0;
+    offset = 0;
+    while (!radius_getnextattr(pack, &attr, RADIUS_ATTR_VENDOR_SPECIFIC,
+			       RADIUS_VENDOR_WISPR,
+			       RADIUS_ATTR_WISPR_REDIRECTION_URL,
+			       0, &offset)) {
+      size_t nlen = attr->l - 2;
 
-    if (clen + nlen > sizeof(params->url) - 1)
-      nlen = sizeof(params->url) - clen - 1;
+      seen = 1;
 
-    if (nlen > 0) {
-      memcpy(params->url + clen, url, nlen);
-      params->url[clen + nlen] = 0;
-      params->flags |= UAM_CLEAR_URL;
+      if (rejected) continue;
+
+      if (radius_url_unsafe(attr->v.t, nlen)) {
+	/* drop the whole URL, not only this part of it */
+	rejected = 1;
+	continue;
+      }
+
+      if (wispr_len + nlen > sizeof(wispr_url) - 1)
+	nlen = sizeof(wispr_url) - wispr_len - 1;
+
+      memcpy(wispr_url + wispr_len, attr->v.t, nlen);
+      wispr_len += nlen;
+
+      /*if (!is_splash) {
+	params->flags |= REQUIRE_REDIRECT;
+	}*/
     }
 
-    /*if (!is_splash) {
-      params->flags |= REQUIRE_REDIRECT;
-      }*/
+    if (rejected) {
+      radius_url_reject(params, url_set, "WISPr-Redirection-URL");
+    } else if (seen) {
+      memcpy(params->url, wispr_url, wispr_len);
+      params->url[wispr_len] = 0;
+      if (wispr_len > 0)
+	params->flags |= UAM_CLEAR_URL;
+    }
   }
 
   /* Session-Terminate-Time */

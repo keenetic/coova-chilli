@@ -190,6 +190,18 @@ static int bytetosphex(uint8_t *src, const size_t IN_LEN, char *dst,
   }
 */
 
+/*
+ * Returns 1 if s cannot be sent as an HTTP header value: CR or LF
+ * would end the header and let the value inject headers or a body.
+ */
+static int redir_hdr_unsafe(bstring s) {
+  int i;
+  for (i = 0; i < blength(s); i++)
+    if (s->data[i] < 0x20 || s->data[i] == 0x7f)
+      return 1;
+  return 0;
+}
+
 static void redir_http(bstring s, char *code) {
   bassigncstr(s, "HTTP/1.0 ");
   bcatcstr(s, code);
@@ -1574,23 +1586,40 @@ int redir_reply(struct redir_t *redir, struct redir_socket_t *sock,
     if (resp) {
       bstring bt;
       bstring bbody;
+      bstring loc = bfromcstralloc(1024, "");
 
       redir_http(buffer, "302 Moved Temporarily");
       bcatcstr(buffer, "Location: ");
 
       if (url) {
 
-        bconcat(buffer, url);
+        bassign(loc, url);
 
       } else if (!_options.redirurl && redirurl && *redirurl) {
-	bcatcstr(buffer, redirurl);
+	bassigncstr(loc, redirurl);
       } else {
-        bt = bfromcstralloc(1024,"");
-        redir_buildurl(conn, bt, redir, resp, timeleft, hexchal,
+        redir_buildurl(conn, loc, redir, resp, timeleft, hexchal,
                        uid, userurl, reply, redirurl, hismac, hisip);
-        bconcat(buffer, bt);
-        bdestroy(bt);
       }
+
+      if (redir_hdr_unsafe(loc)) {
+        if (!redir->url) {
+          syslog(LOG_ERR, "%s: Location URL contains control characters "
+                 "and no uamserver is configured, not replying", __FUNCTION__);
+          bdestroy(loc);
+          bdestroy(buffer);
+          return -1;
+        }
+        syslog(LOG_WARNING, "%s: Location URL contains control characters, "
+               "using the UAM URL", __FUNCTION__);
+        bstring_buildurl(loc, conn, redir, redir->url, resp, timeleft,
+                         hexchal, uid, userurl, reply, NULL,
+                         hismac, hisip, "&");
+        redirurl = NULL;
+      }
+
+      bconcat(buffer, loc);
+      bdestroy(loc);
 
       bcatcstr(buffer, "\r\nContent-Type: text/html; charset=UTF-8\r\n");
 
